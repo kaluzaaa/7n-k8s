@@ -2,6 +2,28 @@
 
 Prosta aplikacja w Go do demonstracji integracji z Kubernetes.
 
+**GitHub:** [github.com/kaluzaaa/7n-k8s](https://github.com/kaluzaaa/7n-k8s)
+
+## Publiczny obraz Docker
+
+Aplikacja jest dostępna jako gotowy obraz Docker na Docker Hub:
+
+**Docker Hub:** [`lukaszkaluzny/k8s-demo-app:latest`](https://hub.docker.com/r/lukaszkaluzny/k8s-demo-app)
+
+```bash
+# Uruchom z Docker
+docker run -p 8080:8080 lukaszkaluzny/k8s-demo-app:latest
+
+# Lub użyj w Kubernetes (manifest dostępny w repozytorium)
+kubectl apply -f k8s-manifest.yaml
+```
+
+**Charakterystyka obrazu:**
+- Multistage build (golang:1.25-alpine → alpine:latest)
+- Rozmiar: ~33 MB
+- Architektura: linux/amd64
+- Statyczna kompilacja (CGO_ENABLED=0)
+
 ## Uruchomienie
 
 ```bash
@@ -189,6 +211,152 @@ curl -s http://localhost:8080/metrics | grep "^app_"
 curl -s http://localhost:8080/metrics | grep app_business_operation_duration
 ```
 
+## Testowanie Obciążenia i HPA
+
+### Pobranie IP Load Balancera (Kubernetes)
+
+```bash
+# Pobierz external IP serwisu
+export LB_IP=$(kubectl get service k8s-demo-app -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+echo "Load Balancer IP: $LB_IP"
+```
+
+### Test Obciążenia CPU (HPA Autoscaling)
+
+**Metoda 1: Użyj wbudowanego endpointu /load/cpu**
+
+Najłatwiejsza metoda - aplikacja sama obciąży swoje CPU:
+
+```bash
+# Uruchom obciążenie CPU na 5 minut (zalecane do testowania HPA)
+for i in {1..10}; do
+  curl -X POST "http://$LB_IP/load/cpu?duration=5m" &
+done
+
+# Obserwuj HPA w czasie rzeczywistym
+kubectl get hpa k8s-demo-app-hpa -w
+
+# W osobnym terminalu obserwuj pody
+kubectl get pods -l app=k8s-demo-app -w
+```
+
+**Co się stanie:**
+- CPU wzrośnie powyżej 50% (target w HPA)
+- HPA automatycznie zwiększy liczbę replik (min: 2, max: 10)
+- Jeśli klaster nie ma wystarczających zasobów, Cluster Autoscaler doda nowe node'y
+- Po zakończeniu obciążenia (5 min), HPA poczeka 5 minut (stabilizationWindowSeconds) i zacznie skalować w dół
+
+### Test Obciążenia Pamięci (HPA Autoscaling)
+
+```bash
+# Alokuj 150 MB pamięci na każdym podzie przez 5 minut
+for i in {1..5}; do
+  curl -X POST "http://$LB_IP/load/memory?mb=150&duration=5m" &
+done
+
+# Obserwuj HPA
+kubectl get hpa k8s-demo-app-hpa -w
+```
+
+### Test Obciążenia HTTP (Apache Bench)
+
+**Metoda 2: Generowanie ruchu HTTP z Apache Bench**
+
+Wymaga zainstalowanego `ab` (Apache Bench):
+
+```bash
+# Test podstawowy - 10000 requestów, 50 równoczesnych połączeń
+ab -n 10000 -c 50 http://$LB_IP/
+
+# Test intensywny - 100000 requestów, 200 równoczesnych połączeń
+ab -n 100000 -c 200 http://$LB_IP/
+
+# Test endpointu biznesowego (POST)
+ab -n 10000 -c 100 -p /dev/null -T application/json -m POST http://$LB_IP/api/orders
+```
+
+### Test Obciążenia z Bash Loop
+
+**Metoda 3: Prosty bash loop**
+
+```bash
+# Generowanie ciągłego ruchu przez 5 minut
+timeout 5m bash -c 'while true; do
+  for i in {1..100}; do
+    curl -s http://$LB_IP/api/orders &
+    curl -s http://$LB_IP/api/users &
+    curl -s http://$LB_IP/api/products &
+  done
+  wait
+done'
+
+# Obserwuj HPA
+kubectl get hpa k8s-demo-app-hpa -w
+```
+
+### Monitorowanie podczas testu
+
+Otwórz kilka terminali i uruchom równolegle:
+
+```bash
+# Terminal 1: Obserwuj HPA
+watch -n 2 "kubectl get hpa k8s-demo-app-hpa"
+
+# Terminal 2: Obserwuj pody
+watch -n 2 "kubectl get pods -l app=k8s-demo-app"
+
+# Terminal 3: Obserwuj node'y (Cluster Autoscaler)
+watch -n 5 "kubectl get nodes"
+
+# Terminal 4: Sprawdź metryki CPU/Memory
+watch -n 2 "kubectl top pods -l app=k8s-demo-app"
+```
+
+### Weryfikacja wyników testu
+
+```bash
+# Sprawdź current metryki HPA
+kubectl get hpa k8s-demo-app-hpa
+
+# Sprawdź historię skalowania
+kubectl describe hpa k8s-demo-app-hpa
+
+# Sprawdź logi podów
+kubectl logs -l app=k8s-demo-app --tail=50
+
+# Sprawdź metryki Prometheus
+curl -s http://$LB_IP/metrics | grep -E "^(app_cpu_load_active|app_memory_allocated_bytes|http_requests_total)"
+```
+
+### Sprzątanie po teście
+
+```bash
+# Reset stanu aplikacji
+curl -X POST http://$LB_IP/control/reset
+
+# Opcjonalnie: skaluj ręcznie deployment do min replicas
+kubectl scale deployment k8s-demo-app --replicas=2
+```
+
+### Oczekiwane zachowanie HPA
+
+**Podczas wzrostu obciążenia:**
+- HPA wykrywa CPU > 50% (lub Memory > 70%)
+- Rozpoczyna scale-up zgodnie z polityką:
+  - Max: 100% wzrost (2x) lub +2 pody na 30s
+  - Brak stabilization window dla scale-up (natychmiastowa reakcja)
+
+**Podczas spadku obciążenia:**
+- HPA czeka 5 minut (stabilizationWindowSeconds: 300)
+- Rozpoczyna scale-down:
+  - Max: 50% redukcja na 60s
+  - Stopniowe zmniejszanie liczby replik
+
+**Cluster Autoscaler:**
+- Jeśli pody są w stanie `Pending` z powodu braku zasobów
+- Automatycznie dodaje nowe node'y do klastra
+- Po zmniejszeniu obciążenia usuwa nieużywane node'y (po ~10 min)
+
 ## Logowanie
 
 Wszystkie logi są wypisywane na **stdout** w formacie **JSON** (structured logging):
@@ -220,7 +388,7 @@ metadata:
 spec:
   containers:
   - name: app
-    image: your-registry/k8s-demo-app:latest
+    image: lukaszkaluzny/k8s-demo-app:latest
     ports:
     - containerPort: 8080
     livenessProbe:
@@ -285,16 +453,36 @@ spec:
 
 ## Budowanie
 
+### Budowanie lokalnie (Go)
+
 ```bash
 cd source
 go build -o k8s-demo-app main.go
 ./k8s-demo-app
 ```
 
+### Budowanie obrazu Docker
+
+```bash
+cd source
+
+# Build dla pojedynczej architektury (lokalny test)
+docker build -t lukaszkaluzny/k8s-demo-app:latest .
+
+# Build i push dla amd64 (dla Kubernetes)
+docker buildx build --platform linux/amd64 -t lukaszkaluzny/k8s-demo-app:latest --push .
+
+# Multi-arch build (opcjonalnie)
+docker buildx build --platform linux/amd64,linux/arm64 -t lukaszkaluzny/k8s-demo-app:latest --push .
+```
+
+**Uwaga:** Obraz jest już dostępny publicznie na Docker Hub: `lukaszkaluzny/k8s-demo-app:latest`
+
 ## Wymagania
 
-- Go 1.21 lub nowszy
+- Go 1.25 lub nowszy
 - Brak zewnętrznych zależności poza `prometheus/client_golang`
+- Docker (opcjonalnie, do budowania obrazu)
 
 ## Funkcje
 
